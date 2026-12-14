@@ -1,40 +1,31 @@
+from pathlib import Path
+
 import streamlit as st
 from streamlit_js_eval import get_geolocation
 import mygeotab
-import pandas as pd
 import folium
+from requests.exceptions import RequestException
 from streamlit_folium import folium_static
 from shapely.geometry import Point, Polygon
 
-# Initialize session state for location and selected tab
-if 'user_lat' not in st.session_state:
-    st.session_state['user_lat'] = None
-if 'user_lon' not in st.session_state:
-    st.session_state['user_lon'] = None
-if 'current_tab' not in st.session_state:
-    st.session_state['current_tab'] = None
+GEOTAB_DATABASE = 'nycsbus'
+GEOTAB_SERVER = 'afmfe.att.com'
+MAPBOX_STYLE = 'vr00n-nycsbus/cm0404e2900bj01qvc6c381fn'
 
-# Mapbox token and style
-
-mapbox_token = st.secrets["mapbox_token"]
-mapbox_style = "mapbox://styles/vr00n-nycsbus/cm0404e2900bj01qvc6c381fn"
-
-# Function to authenticate with Geotab and get devices
 @st.cache_data(show_spinner=False)
-def authenticate_geotab():
-    database = 'nycsbus'
-    server = 'afmfe.att.com'
-    geotab_username = st.secrets["geotab_username"]
-    geotab_password = st.secrets["geotab_password"]
-    api = mygeotab.API(username=geotab_username, password=geotab_password, database=database, server=server)
-    api.authenticate()
-    devices = api.get('Device')
-    df_id = pd.json_normalize(devices)[['name', 'id']]
-    df_id.columns = ["Vehicle", "ID"]
-    return df_id
+def get_device_ids(username, password):
+    api = geotab_api(username, password)
+    ids_by_name = {}
+    for device in api.get('Device') or []:
+        if device.get('name') and device.get('id'):
+            ids_by_name.setdefault(device['name'], device['id'])
+    return ids_by_name
 
-# Load and display the logo
-logo_path = "nycsbus-small-logo.png"
+
+def geotab_api(username, password):
+    return mygeotab.API(
+        username=username, password=password, database=GEOTAB_DATABASE, server=GEOTAB_SERVER
+    )
 
 # Display the logo and the title at the top
 col1, col2 = st.columns([0.8, 0.2])
@@ -43,29 +34,7 @@ with col1:
     st.subheader("For security reasons, this only works if you are located in a NYCSBUS depot")
 
 with col2:
-    st.markdown(
-        f'''
-        <div style="display:flex;justify-content:flex-end">
-            <img src="{logo_path}" alt="NYCSBUS" style="height:50%;max-height:40px;"/>
-        </div>
-        ''',
-        unsafe_allow_html=True
-    )
-
-# Function to get user location using streamlit_js_eval
-def get_user_location():
-    location = get_geolocation()
-    if location:
-        st.session_state['user_lat'] = location['coords']['latitude']
-        st.session_state['user_lon'] = location['coords']['longitude']
-
-get_user_location()
-
-# Function to check if a point is within a polygon
-def is_within_bounds(lat, lon, bounds):
-    polygon = Polygon(bounds)
-    point = Point(lon, lat)
-    return polygon.contains(point)
+    st.image(str(Path(__file__).with_name('nycsbus-small-logo.png')), width=80)
 
 # Define boundaries for depots
 greenpoint_bounds = [
@@ -111,109 +80,100 @@ sharrotts_bounds = [
     [-74.2407447373859, 40.54024199200984]
 ]
 
-# Function to switch to the appropriate tab based on user location
-def switch_to_nearest_tab():
-    if st.session_state['user_lat'] and st.session_state['user_lon']:
-        if is_within_bounds(st.session_state['user_lat'], st.session_state['user_lon'], greenpoint_bounds):
-            st.session_state['current_tab'] = 'Greenpoint'
-        elif is_within_bounds(st.session_state['user_lat'], st.session_state['user_lon'], zerega_bounds):
-            st.session_state['current_tab'] = 'Zerega'
-        elif is_within_bounds(st.session_state['user_lat'], st.session_state['user_lon'], conner_bounds):
-            st.session_state['current_tab'] = 'Conner'
-        elif is_within_bounds(st.session_state['user_lat'], st.session_state['user_lon'], jamaica_bounds):
-            st.session_state['current_tab'] = 'Jamaica'
-        elif is_within_bounds(st.session_state['user_lat'], st.session_state['user_lon'], richmond_terrace_bounds):
-            st.session_state['current_tab'] = 'Richmond Terrace'
-        elif is_within_bounds(st.session_state['user_lat'], st.session_state['user_lon'], sharrotts_bounds):
-            st.session_state['current_tab'] = 'Sharrotts'
-        else:
-            st.warning("You are not within any defined bus yard boundaries.")
-        st.write("Current tab set to:", st.session_state['current_tab'])  # Debugging output
+DEPOTS = {
+    'Greenpoint': Polygon(greenpoint_bounds),
+    'Zerega': Polygon(zerega_bounds),
+    'Conner': Polygon(conner_bounds),
+    'Jamaica': Polygon(jamaica_bounds),
+    'Richmond Terrace': Polygon(richmond_terrace_bounds),
+    'Sharrotts': Polygon(sharrotts_bounds),
+}
 
-switch_to_nearest_tab()
-# st.session_state['current_tab'] = 'Greenpoint'
 
-# Function to clean and normalize the vehicle name
+def coordinates(data):
+    if not isinstance(data, dict):
+        return None
+    lat, lon = data.get('latitude'), data.get('longitude')
+    if (isinstance(lat, (int, float)) and -90 <= lat <= 90
+            and isinstance(lon, (int, float)) and -180 <= lon <= 180):
+        return lat, lon
+    return None
+
+
+def depot_at(location):
+    lat, lon = location
+    point = Point(lon, lat)
+    return next((name for name, polygon in DEPOTS.items() if polygon.contains(point)), None)
+
 def clean_vehicle_name(vehicle_name):
     vehicle_name = vehicle_name.upper().strip()
     if not vehicle_name.startswith("NT"):
         vehicle_name = "NT" + vehicle_name
     return vehicle_name
 
-# Function to display bus location on a map
-def display_bus_location():
+def display_bus_location(user_location):
     vehicle_name = st.text_input("Please enter the four digit Bus ID.", placeholder="1234")
 
-    if st.button("Show Bus Location"):
-        if vehicle_name:
-            vehicle_name = clean_vehicle_name(vehicle_name)
+    if not st.button("Show Bus Location"):
+        return
+    if not vehicle_name.strip():
+        st.error("Please enter the four digit Bus ID.")
+        return
+    vehicle_name = clean_vehicle_name(vehicle_name)
 
-            df_id = authenticate_geotab()
+    try:
+        username = st.secrets['geotab_username']
+        password = st.secrets['geotab_password']
+        mapbox_token = st.secrets['mapbox_token']
+    except (FileNotFoundError, KeyError):
+        st.error("Bus lookup is not configured. Please contact the app administrator.")
+        return
+    if not all(isinstance(value, str) and value.strip() for value in (username, password, mapbox_token)):
+        st.error("Bus lookup is not configured. Please contact the app administrator.")
+        return
 
-            # Look up the internal Geotab ID based on the vehicle name provided by the user
-            geotab_id = df_id[df_id['Vehicle'] == vehicle_name]['ID'].values
-            if len(geotab_id) == 0:
-                st.error(f"No Geotab ID found for vehicle '{vehicle_name}'.")
-                return
-            geotab_id = geotab_id[0]
+    try:
+        geotab_id = get_device_ids(username, password).get(vehicle_name)
+        if geotab_id is None:
+            st.error(f"No Geotab ID found for vehicle '{vehicle_name}'.")
+            return
+        api = geotab_api(username, password)
+        statuses = api.get('DeviceStatusInfo', search={'deviceSearch': {'id': geotab_id}})
+    except mygeotab.exceptions.AuthenticationException:
+        st.error("Geotab authentication failed. Please contact the app administrator.")
+        return
+    except (mygeotab.exceptions.MyGeotabException, mygeotab.exceptions.TimeoutException, RequestException):
+        st.error("Geotab is temporarily unavailable. Please try again.")
+        return
 
-            # Query Geotab for the device status using the internal ID
-            api = mygeotab.API(username=st.secrets["geotab_username"], password=st.secrets["geotab_password"], database='nycsbus', server='afmfe.att.com')
-            try:
-                device_statuses = api.get('DeviceStatusInfo', search={'deviceSearch': {'id': geotab_id}})
+    if not statuses:
+        st.error("No data found for this vehicle.")
+        return
+    bus_location = coordinates(statuses[0])
+    if bus_location is None:
+        st.error("Bus location not available.")
+        return
+    if depot_at(bus_location) is None:
+        st.error("The bus is not currently inside a depot. For privacy reasons, we cannot show its location.")
+        return
 
-                if device_statuses:
-                    device_status = device_statuses[0]
-                    bus_lat = device_status.get('latitude', None)
-                    bus_lon = device_status.get('longitude', None)
+    tiles = f"https://api.mapbox.com/styles/v1/{MAPBOX_STYLE}/tiles/256/{{z}}/{{x}}/{{y}}@2x?access_token={mapbox_token}"
+    m = folium.Map(location=bus_location, zoom_start=19, tiles=tiles, attr="Mapbox")
+    folium.Marker(bus_location, popup=vehicle_name, icon=folium.Icon(color='red', icon='bus', prefix='fa')).add_to(m)
+    folium.Marker(user_location, popup='Your Location', icon=folium.Icon(color='blue', icon='user', prefix='fa')).add_to(m)
+    folium_static(m, width=350, height=500)
 
-                    if bus_lat and bus_lon:
-                        st.write("Bus coordinates:", bus_lat, bus_lon)  # Debugging output
-                        # Check if the bus is within the bounds of any depot
-                        if (is_within_bounds(bus_lat, bus_lon, greenpoint_bounds) or 
-                            is_within_bounds(bus_lat, bus_lon, zerega_bounds) or
-                            is_within_bounds(bus_lat, bus_lon, conner_bounds) or
-                            is_within_bounds(bus_lat, bus_lon, jamaica_bounds) or
-                            is_within_bounds(bus_lat, bus_lon, richmond_terrace_bounds) or
-                            is_within_bounds(bus_lat, bus_lon, sharrotts_bounds)):
 
-                            # Center the map on the bus location
-                            m = folium.Map(location=[bus_lat, bus_lon], zoom_start=19, 
-                                tiles=f"https://api.mapbox.com/styles/v1/vr00n-nycsbus/cm0404e2900bj01qvc6c381fn/tiles/256/{{z}}/{{x}}/{{y}}@2x?access_token={mapbox_token}", 
-                                attr="Mapbox")
-
-                            # Add bus marker
-                            folium.Marker(
-                                [bus_lat, bus_lon], 
-                                popup=f'{vehicle_name}', 
-                                icon=folium.Icon(color='red', icon='bus', prefix='fa')
-                            ).add_to(m)
-
-                            # Add user location marker if available
-                            if st.session_state['user_lat'] and st.session_state['user_lon']:
-                                folium.Marker(
-                                    [st.session_state['user_lat'], st.session_state['user_lon']], 
-                                    popup='Your Location', 
-                                    icon=folium.Icon(color='blue', icon='user', prefix='fa')
-                                ).add_to(m)
-
-                            st.write("The bus is inside a defined depot boundary.")  # Debugging output
-                            # Optimize map for mobile view
-                            folium_static(m, width=350, height=500)
-                        else:
-                            st.error("The bus is not currently inside a depot. For privacy reasons, we cannot show its location.")
-                    else:
-                        st.error("Bus location not available.")
-                else:
-                    st.error("No data found for this vehicle.")
-            except mygeotab.exceptions.AuthenticationException:
-                st.error("Authentication failed!")
-        else:
-            st.error("Please enter the four digit Bus ID.")
-
-# Show the appropriate tab content
-if st.session_state['current_tab']:
-    st.header(f"You are in the {st.session_state['current_tab']} area")
-    display_bus_location()
+location = get_geolocation()
+user_location = coordinates(location.get('coords')) if isinstance(location, dict) else None
+if location is None:
+    st.info("Waiting for your location. Allow location access in your browser to continue.")
+elif user_location is None:
+    st.warning("Unable to determine your location. Enable location access in your browser and reload this page.")
 else:
-    st.warning("Unable to determine your location.")
+    depot = depot_at(user_location)
+    if depot is None:
+        st.warning("You are not within any defined bus yard boundaries.")
+    else:
+        st.header(f"You are in the {depot} area")
+        display_bus_location(user_location)

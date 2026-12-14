@@ -3,6 +3,7 @@ altair>=5,<6
 
 pandas==2.2.3
 numpy<2  # keeps binary wheels + avoids downstream surprises
+pyarrow==25.0.1  # PyArrow 26+ requires NumPy 2; Streamlit 1.32 requires NumPy 1.
 
 streamlit-folium==0.26.1
 streamlit-js-eval==1.0.0
